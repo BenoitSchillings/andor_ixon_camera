@@ -916,17 +916,6 @@ class AndorUI:
         target_layout.addStretch()
         right_widget.layout().addWidget(target_row)
 
-        # Data directory with disk space
-        data_row = QtWidgets.QWidget()
-        data_layout = QtWidgets.QHBoxLayout(data_row)
-        data_layout.setContentsMargins(0, 0, 0, 0)
-        data_layout.addWidget(QtWidgets.QLabel("Data:"))
-        self.data_dir_edit = QtWidgets.QLineEdit(getattr(self.args, 'data_dir', '.'))
-        self.data_dir_edit.setFixedWidth(150)
-        data_layout.addWidget(self.data_dir_edit)
-        data_layout.addStretch()
-        right_widget.layout().addWidget(data_row)
-
         # Format selection
         format_widget = QtWidgets.QWidget()
         format_layout = QtWidgets.QHBoxLayout(format_widget)
@@ -1261,8 +1250,8 @@ class AndorUI:
         target = self.target_edit.text().strip()
         filter_name = self.filter_edit.text().strip() or None
 
-        # Update session manager base path from UI
-        self.session.base_path = Path(self.data_dir_edit.text()).resolve()
+        # Session base path defaults to current working directory
+        self.session.base_path = Path(".").resolve()
 
         # Get camera settings for logging
         camera_settings = {
@@ -1368,20 +1357,20 @@ class AndorUI:
             self.ser_writer.add_image(save_data)
             return
 
-        # FITS mode: save individual files
-        # Create directory for target (no leading dot)
+        # FITS mode: save individual files into ./<YYYY-MM-DD>/<prefix>_<HHMMSS>.fits
         target = self.target_edit.text().strip() or "capture"
-        data_dir = Path(self.data_dir_edit.text()).resolve()
-        target_dir = data_dir / target
-        target_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now()
+        date_dir = Path(now.strftime("%Y-%m-%d"))
+        date_dir.mkdir(parents=True, exist_ok=True)
+        time_str = now.strftime("%H%M%S_%f")  # microseconds to disambiguate
 
         if not HAS_ASTROPY:
-            fn = str(target_dir / f"{target}_{time.time_ns()}.npy")
+            fn = str(date_dir / f"{target}_{time_str}.npy")
             np.save(fn, save_data)
             print(f"Saved: {fn}")
             return
 
-        fn = str(target_dir / f"{target}_{time.time_ns()}.fits")
+        fn = str(date_dir / f"{target}_{time_str}.fits")
 
         hdr = fits.Header()
         hdr['EXPTIME'] = self.exp_spinbox.value()
@@ -2133,8 +2122,6 @@ Keyboard shortcuts:
                         help="Target name (e.g., M42, NGC7000)")
     parser.add_argument("--filter", type=str, default="",
                         help="Filter name (e.g., Ha, OIII, L)")
-    parser.add_argument("--data-dir", type=str, default=".",
-                        help="Base directory for data (default: current dir)")
     parser.add_argument("--ratio", type=float, default=1.0,
                         help="Center crop ratio (0.5 = center 50%%, 1.0 = full frame)")
 
