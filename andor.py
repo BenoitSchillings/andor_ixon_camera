@@ -886,6 +886,8 @@ class AndorCamera:
         self._handle = at_32()
         self._width = 0
         self._height = 0
+        self._image_width = 0  # Current ROI width (for buffer allocation)
+        self._image_height = 0  # Current ROI height
         self._camera_index = camera_index
 
         # Get camera handle if multiple cameras
@@ -921,6 +923,8 @@ class AndorCamera:
         print("x3")
         self._width = width.value
         self._height = height.value
+        self._image_width = self._width  # Default to full frame
+        self._image_height = self._height
 
     def __enter__(self) -> "AndorCamera":
         return self
@@ -1098,6 +1102,7 @@ class AndorCamera:
         """
         mode = 1 if maintain else 0
         _check_error(_lib.SetCoolerMode(c_int(mode)), "SetCoolerMode")
+        print(f"[CAM] Cooler Mode: {'maintain' if maintain else 'off'} after shutdown")
 
     def set_fan_mode(self, mode: FanMode) -> None:
         """Set fan operating mode."""
@@ -1217,6 +1222,10 @@ class AndorCamera:
             ),
             "SetImage"
         )
+
+        # Track actual image dimensions for buffer allocation
+        self._image_width = (hend - hstart + 1) // hbin
+        self._image_height = (vend - vstart + 1) // vbin
 
     def set_full_image(self, hbin: int = 1, vbin: int = 1) -> None:
         """Set full image with specified binning."""
@@ -1359,7 +1368,7 @@ class AndorCamera:
         data : np.ndarray
             Image data as 2D numpy array.
         """
-        size = self._width * self._height
+        size = self._image_width * self._image_height
 
         if dtype == "uint16":
             buffer = (c_ushort * size)()
@@ -1367,25 +1376,25 @@ class AndorCamera:
                 _lib.GetAcquiredData16(buffer, at_u32(size)),
                 "GetAcquiredData16"
             )
-            return np.ctypeslib.as_array(buffer).reshape(self._height, self._width).copy()
+            return np.ctypeslib.as_array(buffer).reshape(self._image_height, self._image_width).copy()
         elif dtype == "float32":
             buffer = (c_float * size)()
             _check_error(
                 _lib.GetAcquiredFloatData(buffer, at_u32(size)),
                 "GetAcquiredFloatData"
             )
-            return np.ctypeslib.as_array(buffer).reshape(self._height, self._width).copy()
+            return np.ctypeslib.as_array(buffer).reshape(self._image_height, self._image_width).copy()
         else:  # int32
             buffer = (at_32 * size)()
             _check_error(
                 _lib.GetAcquiredData(buffer, at_u32(size)),
                 "GetAcquiredData"
             )
-            return np.ctypeslib.as_array(buffer).reshape(self._height, self._width).copy()
+            return np.ctypeslib.as_array(buffer).reshape(self._image_height, self._image_width).copy()
 
     def get_most_recent_image(self, dtype: str = "uint16") -> np.ndarray:
         """Get most recent image from circular buffer."""
-        size = self._width * self._height
+        size = self._image_width * self._image_height
 
         if dtype == "uint16":
             buffer = (c_ushort * size)()
@@ -1400,11 +1409,11 @@ class AndorCamera:
                 "GetMostRecentImage"
             )
 
-        return np.ctypeslib.as_array(buffer).reshape(self._height, self._width).copy()
+        return np.ctypeslib.as_array(buffer).reshape(self._image_height, self._image_width).copy()
 
     def get_oldest_image(self, dtype: str = "uint16") -> np.ndarray:
         """Get oldest image from circular buffer."""
-        size = self._width * self._height
+        size = self._image_width * self._image_height
 
         if dtype == "uint16":
             buffer = (c_ushort * size)()
@@ -1419,7 +1428,7 @@ class AndorCamera:
                 "GetOldestImage"
             )
 
-        return np.ctypeslib.as_array(buffer).reshape(self._height, self._width).copy()
+        return np.ctypeslib.as_array(buffer).reshape(self._image_height, self._image_width).copy()
 
     def get_number_new_images(self) -> Tuple[int, int]:
         """Get range of new images available (first, last)."""
@@ -1459,7 +1468,7 @@ class AndorCamera:
             Last valid image index.
         """
         num_images = last - first + 1
-        size = self._width * self._height * num_images
+        size = self._image_width * self._image_height * num_images
         valid_first = at_32()
         valid_last = at_32()
 
@@ -1484,7 +1493,7 @@ class AndorCamera:
                 "GetImages"
             )
 
-        data = np.ctypeslib.as_array(buffer).reshape(num_images, self._height, self._width).copy()
+        data = np.ctypeslib.as_array(buffer).reshape(num_images, self._image_height, self._image_width).copy()
         return (data, valid_first.value, valid_last.value)
 
     # ========================================================================
@@ -1583,6 +1592,7 @@ class AndorCamera:
             Use get_number_vs_amplitudes() to find available options.
         """
         _check_error(_lib.SetVSAmplitude(c_int(index)), "SetVSAmplitude")
+        print(f"[CAM] VS Amplitude: index={index}")
 
     def get_vs_amplitudes(self) -> List[str]:
         """
@@ -2229,7 +2239,7 @@ class AndorCamera:
         frame : np.ndarray or None
             Image data as 2D numpy array, or None if no new data.
         """
-        size = self._width * self._height
+        size = self._image_width * self._image_height
 
         if dtype == "uint16":
             buffer = (c_ushort * size)()
@@ -2239,7 +2249,7 @@ class AndorCamera:
             code = _lib.GetMostRecentImage(buffer, at_u32(size))
 
         if code == ErrorCode.DRV_SUCCESS:
-            return np.ctypeslib.as_array(buffer).reshape(self._height, self._width).copy()
+            return np.ctypeslib.as_array(buffer).reshape(self._image_height, self._image_width).copy()
         elif code == ErrorCode.DRV_NO_NEW_DATA:
             return None
         else:

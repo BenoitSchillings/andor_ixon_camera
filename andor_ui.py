@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Andor iXon Ultra 888 Camera UI
 
@@ -46,7 +45,8 @@ import pyqtgraph as pg
 from andor import (
     get_camera, AndorCamera, SimulatedCamera,
     AcquisitionMode, ReadMode, TriggerMode,
-    SpuriousNoiseFilterMode, ErrorCode
+    SpuriousNoiseFilterMode, ErrorCode,
+    ShutterMode, ShutterType
 )
 from session import SessionManager
 import json
@@ -130,6 +130,22 @@ class CameraWorker(QObject):
         self.em_gain = 100
         self.video_mode = True
         self.restart_needed = False
+        self.shutter_pending = False
+        self.pending_shutter_open = True
+        self.cooler_pending = False
+        self.pending_cooler_on = False
+        self.pending_cooler_temp = -80
+        self.temp_pending = False        # set_temperature from UI
+        self.pending_temp = -60
+        self.advanced_pending = False    # set_em_advanced from UI
+        self.pending_advanced = True
+        self.denoise_pending = False     # set_filter_mode from UI
+        self.pending_denoise = False
+        self.shutdown_step_pending = False  # cooler shutdown step
+        self.shutdown_step_result = None   # (current_temp, done) or None
+        self.ratio = 1.0  # Center crop ratio (1.0 = full frame)
+        self.fast = False  # Use maximum readout speed
+        self.vs_amp = None  # Vertical clock amplitude index (None = default)
 
     def start_capture(self):
         """Start the continuous frame capture loop."""
@@ -137,24 +153,163 @@ class CameraWorker(QObject):
         self._last_frame_time = 0
 
         if self.video_mode:
+            D = 0.05  # I2C settle delay between SDK calls
+
             # Video mode: continuous acquisition
             self.camera.setup_video_mode()
-            self.camera.set_exposure_time(self.exposure_time)
-            self.camera.start_acquisition()
 
-            last_image_index = 0
+
+            # Apply fast readout if requested (HS index 0 = 30 MHz, VS index 0 = fastest)
+            if self.fast:
+                self.camera.set_hs_speed(0, 0)  # index 0 = 30 MHz, EM amp
+                self.camera.set_vs_speed(0)     # index 0 = fastest VS
+                try:
+                    self.camera.set_vs_amplitude(2) # +2 voltage for fast VS
+                    time.sleep(D)
+                except Exception as e:
+                    print(f"[Worker] VS amplitude +2 failed: {e}")
+                print("[Worker] Fast mode: 30 MHz HS, fastest VS")
+
+            # Apply custom VS amplitude if specified (overrides fast mode)
+            if self.vs_amp is not None:
+                try:
+                    self.camera.set_vs_amplitude(self.vs_amp)
+                    print(f"[Worker] VS amplitude: index {self.vs_amp}")
+                except Exception as e:
+                    print(f"[Worker] VS amplitude {self.vs_amp} failed: {e}")
+
+            # Apply center crop if ratio < 1.0
+            if self.ratio < 1.0:
+                full_w = self.camera.width
+                full_h = self.camera.height
+                crop_w = int(full_w * self.ratio)
+                crop_h = int(full_h * self.ratio)
+                hstart = (full_w - crop_w) // 2 + 1  # 1-based
+                vstart = (full_h - crop_h) // 2 + 1
+                hend = hstart + crop_w - 1
+                vend = vstart + crop_h - 1
+                self.camera.set_image(1, 1, hstart, hend, vstart, vend)
+                print(f"[Worker] ROI: {crop_w}x{crop_h} (ratio={self.ratio})")
+
+            self.camera.set_exposure_time(self.exposure_time)
+            self.camera.prepare_acquisition()  # Allocate buffers after settings change
+
+            self.camera.start_acquisition()
+            time.sleep(0.1)  # Delay for acquisition to start
+
+            print(f"[Worker] Camera status: {self.camera.status}, is_acquiring: {self.camera.is_acquiring}")
+            last_index = 0
+            frame_count = 0
             while self.running:
-                # Check if there are new images using image index
-                first, last = self.camera.get_number_new_images()
-                if last > last_image_index:
-                    # New frame available
-                    frame = self.camera.get_latest_frame()
+                # Check for pending restart/shutter BEFORE any SDK calls
+                if self.shutter_pending or self.restart_needed:
+                  try:
+                    shutter_only = self.shutter_pending and not self.restart_needed
+                    self.shutter_pending = False
+                    self.restart_needed = False
+                    self.camera.abort_acquisition()
+
+                    if self.pending_shutter_open is not None:
+                        if self.pending_shutter_open:
+                            self.camera.set_shutter(ShutterType.TTL_HIGH, ShutterMode.OPEN, 0, 0)
+                            print("[Worker] Shutter OPEN")
+                        else:
+                            self.camera.set_shutter(ShutterType.TTL_HIGH, ShutterMode.CLOSE, 0, 0)
+                            print("[Worker] Shutter CLOSED")
+                        time.sleep(0.1)
+
+                    if not shutter_only:
+                        print(f"Restarting acquisition: exp={self.exposure_time:.4f}s, gain={self.em_gain}")
+                        D = 0.1
+                        self.camera.set_exposure_time(self.exposure_time)
+                        time.sleep(D)
+                        self.camera.set_output_amplifier(0)
+                        time.sleep(D)
+                        if self.fast:
+                            self.camera.set_hs_speed(0, 0)
+                            time.sleep(D)
+                            self.camera.set_vs_speed(0)
+                            time.sleep(D)
+                            self.camera.set_vs_amplitude(2)
+                            time.sleep(D)
+                        else:
+                            self.camera.set_hs_speed(HS, 0)
+                            time.sleep(D)
+                            self.camera.set_vs_speed(1)
+                            time.sleep(D)
+
+                        if self.vs_amp is not None:
+                            self.camera.set_vs_amplitude(self.vs_amp)
+                            time.sleep(D)
+
+                        self.camera.set_em_advanced(True)
+                        time.sleep(D)
+                        self.camera.set_em_gain_mode(1)
+                        time.sleep(D)
+                        low, high = self.camera.get_em_gain_range()
+                        gain = max(low, min(high, self.em_gain))
+                        if gain != self.em_gain:
+                            print(f"Clamped gain {self.em_gain} to {gain} (range {low}-{high})")
+                        for attempt in range(3):
+                            try:
+                                self.camera.set_emccd_gain(gain)
+                                time.sleep(D)
+                                break
+                            except Exception as e:
+                                if attempt < 2:
+                                    print(f"[Worker] EM gain retry {attempt+1}: {e}")
+                                    time.sleep(0.5)
+                                else:
+                                    print(f"[Worker] EM gain failed after 3 attempts: {e}")
+                        self.camera.set_preamp_gain(1)
+                        time.sleep(D)
+
+                    if self.ratio < 1.0:
+                        full_w = self.camera.width
+                        full_h = self.camera.height
+                        crop_w = int(full_w * self.ratio)
+                        crop_h = int(full_h * self.ratio)
+                        hstart = (full_w - crop_w) // 2 + 1
+                        vstart = (full_h - crop_h) // 2 + 1
+                        hend = hstart + crop_w - 1
+                        vend = vstart + crop_h - 1
+                        self.camera.set_image(1, 1, hstart, hend, vstart, vend)
+                        time.sleep(0.1)
+
+                    self.camera.prepare_acquisition()
+                    time.sleep(0.1)
+                    self.camera.start_acquisition()
+                    time.sleep(0.1)
+                    last_index = 0
+                    print(f"[Worker] Acquisition restarted (frame_count={frame_count})", flush=True)
+                  except Exception as e:
+                    print(f"[Worker] Restart error: {e}", flush=True)
+
+                # Check if there's a new frame in the buffer
+                try:
+                    first, last = self.camera.get_number_new_images()
+                except Exception as e:
+                    print(f"[Worker] get_number_new_images error: {e}", flush=True)
+                    time.sleep(0.1)
+                    continue
+
+                # Only fetch if new frame available (or buffer wrapped)
+                if last > last_index or (last > 0 and last < last_index - 100):
+                    try:
+                        frame = self.camera.get_latest_frame()
+                    except Exception as e:
+                        print(f"[Worker] get_latest_frame error: {e}", flush=True)
+                        time.sleep(0.1)
+                        continue
+
                     if frame is not None:
+                        frame_count += 1
+                        if frame_count == 1 or frame_count % 500 == 0:
+                            print(f"[Worker] Frame {frame_count} (buf={last})", flush=True)
                         self.new_frame_ready.emit(frame)
-                        last_image_index = last
+                        last_index = last
                     time.sleep(0.001)
                 else:
-                    # No new frame yet, wait a bit
                     time.sleep(0.005)
 
                 # Update temperature periodically
@@ -164,37 +319,78 @@ class CameraWorker(QObject):
                     self._temp_counter = 0
 
                 if self._temp_counter % 50 == 0:
-                    sensor, target, ambient, volts, status = self.camera.get_temperature_status()
-                    status_map = {
-                        ErrorCode.DRV_TEMPERATURE_OFF: "Off",
-                        ErrorCode.DRV_TEMPERATURE_STABILIZED: "Stabilized",
-                        ErrorCode.DRV_TEMPERATURE_NOT_STABILIZED: "Cooling...",
-                        ErrorCode.DRV_TEMPERATURE_NOT_REACHED: "Cooling...",
-                        ErrorCode.DRV_TEMPERATURE_DRIFT: "Drift",
-                    }
-                    self.temperature_updated.emit(sensor, target, ambient, volts, status_map.get(status, "Unknown"))
+                    try:
+                        sensor, target, ambient, volts, status = self.camera.get_temperature_status()
+                        status_map = {
+                            ErrorCode.DRV_TEMPERATURE_OFF: "Off",
+                            ErrorCode.DRV_TEMPERATURE_STABILIZED: "Stabilized",
+                            ErrorCode.DRV_TEMPERATURE_NOT_STABILIZED: "Cooling...",
+                            ErrorCode.DRV_TEMPERATURE_NOT_REACHED: "Cooling...",
+                            ErrorCode.DRV_TEMPERATURE_DRIFT: "Drift",
+                        }
+                        self.temperature_updated.emit(sensor, target, ambient, volts, status_map.get(status, "Unknown"))
+                    except Exception as e:
+                        print(f"[Worker] Temperature read error: {e}", flush=True)
 
-                # Check if we need to restart acquisition (e.g., exposure or gain changed)
-                if self.restart_needed:
-                    self.restart_needed = False
-                    print(f"Restarting acquisition: exp={self.exposure_time:.4f}s, gain={self.em_gain}")
-                    self.camera.abort_acquisition()
-                    # Apply same settings as setup_video_mode()
-                    self.camera.set_exposure_time(self.exposure_time)
-                    self.camera.set_output_amplifier(0)  # EM amplifier
-                    self.camera.set_hs_speed(HS, 0)  # index=1 (20 MHz), EM amp
-                    self.camera.set_em_advanced(True)
-                    self.camera.set_em_gain_mode(1)  # 12-bit DAC (0-4095)
-                    # Clamp gain to valid range
-                    low, high = self.camera.get_em_gain_range()
-                    gain = max(low, min(high, self.em_gain))
-                    if gain != self.em_gain:
-                        print(f"Clamped gain {self.em_gain} to {gain} (range {low}-{high})")
-                    self.camera.set_emccd_gain(gain)
-                    self.camera.set_preamp_gain(1)  # 2x preamp
-                    self.camera.set_vs_speed(1)  # VS speed index 1
-                    self.camera.start_acquisition()
-                    last_image_index = 0  # Reset so we don't wait for old frame count
+                if self.cooler_pending:
+                    self.cooler_pending = False
+                    try:
+                        if self.pending_cooler_on:
+                            self.camera.set_temperature(self.pending_cooler_temp)
+                            self.camera.cooler_on()
+                            self.camera.set_temperature(self.pending_cooler_temp)
+                            print(f"[Worker] Cooler ON, target {self.pending_cooler_temp}°C", flush=True)
+                        else:
+                            self.camera.cooler_off()
+                            print("[Worker] Cooler OFF", flush=True)
+                    except Exception as e:
+                        print(f"[Worker] Cooler error: {e}", flush=True)
+
+                if self.temp_pending:
+                    self.temp_pending = False
+                    try:
+                        self.camera.set_temperature(self.pending_temp)
+                        print(f"[Worker] Temperature set to {self.pending_temp}°C", flush=True)
+                    except Exception as e:
+                        print(f"[Worker] Temperature set error: {e}", flush=True)
+
+                if self.advanced_pending:
+                    self.advanced_pending = False
+                    try:
+                        self.camera.set_em_advanced(self.pending_advanced)
+                        low, high = self.camera.get_em_gain_range()
+                        print(f"[Worker] EM Advanced: {self.pending_advanced}, range {low}-{high}")
+                    except Exception as e:
+                        print(f"[Worker] EM advanced error: {e}")
+
+                if self.denoise_pending:
+                    self.denoise_pending = False
+                    try:
+                        from andor import SpuriousNoiseFilterMode as SNFM
+                        if self.pending_denoise:
+                            self.camera.set_filter_mode(SNFM.MEDIAN)
+                        else:
+                            self.camera.set_filter_mode(SNFM.OFF)
+                        print(f"[Worker] Denoise: {'ON' if self.pending_denoise else 'OFF'}")
+                    except Exception as e:
+                        print(f"[Worker] Denoise error: {e}")
+
+                if self.shutdown_step_pending:
+                    self.shutdown_step_pending = False
+                    try:
+                        current_temp, _ = self.camera.get_temperature()
+                        new_target = current_temp + 10
+                        if new_target >= 20:
+                            self.camera.cooler_off()
+                            self.shutdown_step_result = (current_temp, True)
+                        else:
+                            self.camera.set_temperature(int(new_target))
+                            self.shutdown_step_result = (current_temp, False)
+                            print(f"[Worker] Shutdown: {current_temp:.1f}°C → {new_target:.0f}°C target")
+                    except Exception as e:
+                        print(f"[Worker] Shutdown step error: {e}")
+                        self.shutdown_step_result = (20.0, True)  # Fail safe: mark done
+
 
             self.camera.abort_acquisition()
         else:
@@ -382,9 +578,12 @@ class AndorUI:
         self.camera = camera
         self.args = args
 
-        # Image dimensions
-        self.sx = camera.width
-        self.sy = camera.height
+        # Image dimensions (apply ratio for center crop)
+        ratio = getattr(args, 'ratio', 1.0)
+        self.sx = int(camera.width * ratio)
+        self.sy = int(camera.height * ratio)
+        if ratio < 1.0:
+            print(f"[UI] Center crop: {self.sx}x{self.sy} (ratio={ratio})")
 
         # State
         self.idx = 0
@@ -423,7 +622,7 @@ class AndorUI:
 
         # Frame averaging
         self.show_average = False  # Toggle between live and averaged view
-        self.avg_frame_count = 20  # Number of frames to average
+        self.avg_frame_count = 120  # Number of frames to average
         self._frame_buffer = []  # Circular buffer for averaging
 
         # Telescope/mount control via TheSkyX
@@ -517,8 +716,8 @@ class AndorUI:
         # Setup click handler
         self.imv.getImageItem().mouseClickEvent = self.on_click
 
-        # Restore cooler state from saved config (before starting acquisition)
-        self._restore_cooler_state()
+        # Cooler init disabled — use andor_ui_st.py for single-thread SDK access
+        # or run temp.py before launching to set cooler
 
         # Setup worker thread
         self._setup_worker()
@@ -605,7 +804,7 @@ class AndorUI:
         gain_layout.setContentsMargins(0, 0, 0, 0)
 
         self.gain_spinbox = QtWidgets.QSpinBox()
-        self.gain_spinbox.setRange(1, 3964)  # Mode 1: 12-bit DAC
+        self.gain_spinbox.setRange(0, 4095)  # Mode 1: 12-bit DAC
         self.gain_spinbox.setValue(self.args.gain)
         self.gain_spinbox.valueChanged.connect(self.on_gain_changed)
         gain_layout.addWidget(self.gain_spinbox)
@@ -627,6 +826,12 @@ class AndorUI:
         self.cooler_button = QtWidgets.QPushButton("Cooler ON" if self.cooler_is_on else "Cooler OFF")
         self.cooler_button.clicked.connect(self.toggle_cooler)
         mid_widget.layout().addRow("", self.cooler_button)
+
+        # Shutter button
+        self.shutter_is_open = True  # Assume open by default (set in setup_video_mode)
+        self.shutter_button = QtWidgets.QPushButton("Shutter OPEN")
+        self.shutter_button.clicked.connect(self.toggle_shutter)
+        mid_widget.layout().addRow("", self.shutter_button)
 
         # Target temperature
         self.target_temp_spinbox = QtWidgets.QSpinBox()
@@ -717,6 +922,9 @@ class AndorUI:
         self.worker.exposure_time = self.args.exp
         self.worker.em_gain = self.args.gain
         self.worker.video_mode = self.args.exp < 1.0  # Video mode for short exposures
+        self.worker.ratio = getattr(self.args, 'ratio', 1.0)  # Center crop ratio
+        self.worker.fast = getattr(self.args, 'fast', False)  # Maximum readout speed
+        self.worker.vs_amp = getattr(self.args, 'vs_amp', None)  # Vertical clock amplitude
         self.exposure_progress.video_mode = self.worker.video_mode
         self.worker.moveToThread(self.thread)
 
@@ -729,17 +937,23 @@ class AndorUI:
         self.exposure_timer = QTimer()
         self.exposure_timer.timeout.connect(self.update_exposure_progress)
 
+        # Debounce timer for gain/exposure changes (avoids rapid restarts while typing)
+        self._restart_debounce = QTimer()
+        self._restart_debounce.setSingleShot(True)
+        self._restart_debounce.setInterval(500)  # 500ms after last change
+        self._restart_debounce.timeout.connect(self._apply_restart)
+
         # Initialize EM gain mode and value before starting
         self.camera.set_em_advanced(True)
+        time.sleep(0.1)
         self.camera.set_em_gain_mode(1)  # 12-bit DAC (0-4095)
-        # Query actual gain range from camera and update spinbox
+        time.sleep(0.1)
+        # Log actual gain range from camera
         low, high = self.camera.get_em_gain_range()
         print(f"[CAM] EM Gain Range: {low}-{high}")
-        self.gain_spinbox.setRange(low, high)
-        # Clamp initial gain to valid range
-        initial_gain = min(max(self.gain_spinbox.value(), low), high)
-        self.gain_spinbox.setValue(initial_gain)
+        initial_gain = min(self.gain_spinbox.value(), high)  # Clamp to actual range
         self.camera.set_emccd_gain(initial_gain)
+        time.sleep(0.1)
         print(f"Initial settings: exp={self.args.exp:.4f}s, gain={initial_gain}, mode=Real EM")
 
         self.thread.start()
@@ -751,64 +965,69 @@ class AndorUI:
         print(f"Click: ({int(self.pos.x())}, {int(self.pos.y())})")
 
     def on_exposure_changed(self, value):
-        """Handle exposure time change."""
+        """Handle exposure time change (debounced)."""
         print(f"Exposure: {value:.4f} sec")
         self.worker.exposure_time = value
-        self.worker.restart_needed = True
+        self._restart_debounce.start()  # Resets timer on each change
 
     def on_gain_changed(self, value):
-        """Handle EM gain change."""
+        """Handle EM gain change (debounced)."""
         print(f"EM Gain: {value}")
         self.worker.em_gain = value
+        self._restart_debounce.start()  # Resets timer on each change
+
+    def _apply_restart(self):
+        """Apply pending restart after debounce period."""
         self.worker.restart_needed = True
 
     def on_advanced_toggled(self, checked):
-        """Handle advanced mode toggle."""
+        """Handle advanced mode toggle (via worker thread)."""
         print(f"EM Advanced: {checked}")
-        self.camera.set_em_advanced(checked)
-        # Query actual gain range from camera
-        low, high = self.camera.get_em_gain_range()
-        print(f"[CAM] EM Gain Range: {low}-{high}")
-        self.gain_spinbox.setRange(low, high)
+        self.worker.pending_advanced = checked
+        self.worker.advanced_pending = True
 
     def on_target_temp_changed(self, value):
-        """Handle target temperature change."""
+        """Handle target temperature change (via worker thread)."""
+        if not hasattr(self, 'worker'):
+            return  # Not yet initialized
         print(f"Target Temp: {value}°C")
-        self.camera.set_temperature(value)
+        self.worker.pending_temp = value
+        self.worker.temp_pending = True
 
     def toggle_cooler(self):
-        """Toggle cooler on/off."""
+        """Toggle cooler on/off (via worker thread)."""
         if self.cooler_is_on:
-            self.camera.cooler_off()
             self.cooler_is_on = False
             self.cooler_button.setText("Cooler OFF")
-            print("[UI] Cooler OFF")
+            print("[UI] Cooler -> OFF")
+            self.worker.pending_cooler_on = False
         else:
             target = self.target_temp_spinbox.value()
-            self.camera.set_temperature(target)
-            self.camera.cooler_on()
             self.cooler_is_on = True
             self.cooler_button.setText("Cooler ON")
-            print(f"[UI] Cooler ON, target {target}°C")
-        # Update gain range (temperature-dependent)
-        self._update_gain_range()
+            print(f"[UI] Cooler -> ON, target {target}°C")
+            self.worker.pending_cooler_on = True
+            self.worker.pending_cooler_temp = target
+        self.worker.cooler_pending = True
+
+    def toggle_shutter(self):
+        """Toggle shutter open/closed."""
+        if self.shutter_is_open:
+            self.shutter_is_open = False
+            self.shutter_button.setText("Shutter CLOSED")
+            print("[UI] Shutter -> CLOSED")
+        else:
+            self.shutter_is_open = True
+            self.shutter_button.setText("Shutter OPEN")
+            print("[UI] Shutter -> OPEN")
+
+        # Tell worker to apply the shutter change during next restart cycle
+        self.worker.pending_shutter_open = self.shutter_is_open
+        self.worker.shutter_pending = True
 
     def _update_gain_range(self):
-        """Update gain spinbox range from camera."""
-        try:
-            em_adv = self.camera.get_em_advanced()
-            print(f"[UI] EM Advanced: {em_adv}")
-        except Exception:
-            pass
-        low, high = self.camera.get_em_gain_range()
-        print(f"[UI] EM Gain range: {low}-{high}")
-        current = self.gain_spinbox.value()
-        self.gain_spinbox.setRange(low, high)
-        # Clamp current value to new range
-        if current > high:
-            self.gain_spinbox.setValue(high)
-        elif current < low:
-            self.gain_spinbox.setValue(low)
+        """No-op. Gain range queries moved to worker thread to avoid thread-safety issues."""
+        pass
 
     def start_cooler_shutdown(self):
         """Start gradual cooler shutdown procedure."""
@@ -831,24 +1050,22 @@ class AndorUI:
         self.shutdown_timer.start(30000)  # 30 seconds
 
     def _cooler_shutdown_step(self):
-        """Execute one step of the cooler shutdown."""
-        current_temp, _ = self.camera.get_temperature()
-        new_target = current_temp + 10
-
-        if new_target >= 20:
-            # Reached ambient, turn off cooler
-            self.shutdown_timer.stop()
-            self.shutdown_timer = None
-            self.camera.cooler_off()
-            self.cooler_is_on = False
-            self.cooler_button.setText("Cooler OFF")
-            self.shutdown_in_progress = False
-            self.cooler_shutdown_complete = True  # Mark that we did proper shutdown
-            print(f"Cooler shutdown complete at {current_temp:.1f}°C")
-        else:
-            # Raise temperature by 10°C
-            self.camera.set_temperature(int(new_target))
-            print(f"Shutdown: {current_temp:.1f}°C → {new_target:.0f}°C target")
+        """Execute one step of the cooler shutdown (via worker thread)."""
+        # Check if worker completed the previous step
+        if self.worker.shutdown_step_result is not None:
+            current_temp, done = self.worker.shutdown_step_result
+            self.worker.shutdown_step_result = None
+            if done:
+                self.shutdown_timer.stop()
+                self.shutdown_timer = None
+                self.cooler_is_on = False
+                self.cooler_button.setText("Cooler OFF")
+                self.shutdown_in_progress = False
+                self.cooler_shutdown_complete = True
+                print(f"Cooler shutdown complete at {current_temp:.1f}°C")
+                return
+        # Request next step from worker
+        self.worker.shutdown_step_pending = True
 
     def toggle_crosshair(self):
         """Toggle crosshair overlay."""
@@ -865,12 +1082,11 @@ class AndorUI:
         self.bullseye_cross_h.setVisible(self.show_bullseye)
 
     def toggle_denoise(self):
-        """Toggle CIC filter."""
+        """Toggle CIC filter (via worker thread)."""
         self.denoise = not self.denoise
-        if self.denoise:
-            self.camera.set_filter_mode(SpuriousNoiseFilterMode.MEDIAN)
-        else:
-            self.camera.set_filter_mode(SpuriousNoiseFilterMode.OFF)
+        self.worker.pending_denoise = self.denoise
+        self.worker.denoise_pending = True
+        print(f"[UI] Denoise -> {'ON' if self.denoise else 'OFF'}")
 
     def toggle_hotpixel(self):
         """Toggle hot pixel filter."""
@@ -925,7 +1141,12 @@ class AndorUI:
                     )
                     fn = str(filepath)
                 else:
-                    fn = f"{self.filename_edit.text()}{time.time_ns()}.ser"
+                    # Create directory for target (no leading dot)
+                    target = self.target_edit.text().strip() or "capture"
+                    data_dir = Path(self.data_dir_edit.text()).resolve()
+                    target_dir = data_dir / target
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    fn = str(target_dir / f"{target}_{time.time_ns()}.ser")
 
                 self.ser_writer = SerWriter(fn)
                 self.current_capture_path = Path(fn)
@@ -978,7 +1199,12 @@ class AndorUI:
             )
             fn = str(filepath)
         else:
-            fn = f"{self.filename_edit.text()}{time.time_ns()}.ser"
+            # Create directory for target (no leading dot)
+            target = self.target_edit.text().strip() or "capture"
+            data_dir = Path(self.data_dir_edit.text()).resolve()
+            target_dir = data_dir / target
+            target_dir.mkdir(parents=True, exist_ok=True)
+            fn = str(target_dir / f"{target}_{time.time_ns()}.ser")
 
         self.ser_writer = SerWriter(fn)
         self.current_capture_path = Path(fn)
@@ -1095,13 +1321,19 @@ class AndorUI:
             return
 
         # FITS mode: save individual files
+        # Create directory for target (no leading dot)
+        target = self.target_edit.text().strip() or "capture"
+        data_dir = Path(self.data_dir_edit.text()).resolve()
+        target_dir = data_dir / target
+        target_dir.mkdir(parents=True, exist_ok=True)
+
         if not HAS_ASTROPY:
-            fn = f"{self.filename_edit.text()}{time.time_ns()}.npy"
+            fn = str(target_dir / f"{target}_{time.time_ns()}.npy")
             np.save(fn, save_data)
             print(f"Saved: {fn}")
             return
 
-        fn = f"{self.filename_edit.text()}{time.time_ns()}.fits"
+        fn = str(target_dir / f"{target}_{time.time_ns()}.fits")
 
         hdr = fits.Header()
         hdr['EXPTIME'] = self.exp_spinbox.value()
@@ -1190,12 +1422,16 @@ class AndorUI:
         self.min_val = int(np.min(sub))
         self.max_val = int(np.max(sub))
 
-        # Expensive stats only every 3rd display frame
-        if self._display_count % 3 == 0:
-            self.rms = np.std(display_array)
-            fwhm_result = fit_gauss_circular(sub)
-            self.fwhm = fwhm_result if isinstance(fwhm_result, float) else 0.0
-            self.hfd = compute_hfd(sub)
+        # Calculate FWHM/HFD/RMS every frame
+        self.rms = np.std(display_array)
+        fwhm_result = fit_gauss_circular(sub)
+        # Debug: check what fit_gauss_circular returns
+        if self._display_count % 30 == 0:
+            height = self.max_val - self.min_val
+            print(f"[FWHM] sub shape={sub.shape}, min={self.min_val}, max={self.max_val}, height={height}, result={fwhm_result}", flush=True)
+        # fit_gauss_circular returns 0 (int) on low signal, 0.0 on fit failure, or fwhm (float)
+        self.fwhm = float(fwhm_result) if fwhm_result else 0.0
+        self.hfd = compute_hfd(sub)
 
         # Update stats labels
         self.stats_label1.setText(
@@ -1298,13 +1534,13 @@ class AndorUI:
 
     def _load_config(self):
         """Load saved configuration (target temp, cooler state)."""
-        self._saved_target_temp = -60  # Default
+        self._saved_target_temp = -80  # Default
         self._saved_cooler_on = False
         try:
             if CONFIG_FILE.exists():
                 with open(CONFIG_FILE, 'r') as f:
                     config = json.load(f)
-                self._saved_target_temp = config.get('target_temp', -60)
+                self._saved_target_temp = config.get('target_temp', -80)
                 self._saved_cooler_on = config.get('cooler_on', False)
                 print(f"[CONFIG] Loaded: target={self._saved_target_temp}°C, cooler={'ON' if self._saved_cooler_on else 'OFF'}", flush=True)
             else:
@@ -1326,23 +1562,23 @@ class AndorUI:
             print(f"Could not save config: {e}")
 
     def _restore_cooler_state(self):
-        """Restore cooler state from saved config (called after UI is ready)."""
+        """Restore cooler state from saved config (called before worker starts, direct camera calls)."""
         print(f"[COOLER] Restoring state: saved_on={self._saved_cooler_on}, saved_temp={self._saved_target_temp}", flush=True)
 
-        # Set target temperature from saved config
+        # Set target temperature from saved config (block signal to avoid triggering on_target_temp_changed)
+        self.target_temp_spinbox.blockSignals(True)
         self.target_temp_spinbox.setValue(self._saved_target_temp)
-        self.camera.set_temperature(self._saved_target_temp)
+        self.target_temp_spinbox.blockSignals(False)
 
-        # Always turn on cooler if saved state says it should be on
+        # Direct camera calls — worker not running yet, no thread collision
+        self.camera.set_temperature(self._saved_target_temp)
+        time.sleep(0.1)
+
         if self._saved_cooler_on:
-            print(f"[COOLER] Turning on cooler to {self._saved_target_temp}°C", flush=True)
             self.camera.cooler_on()
             self.cooler_is_on = True
             self.cooler_button.setText("Cooler ON")
-            actual_state = self.camera.is_cooler_on()
-            print(f"[COOLER] Cooler started, is_on={actual_state}", flush=True)
-            if not actual_state:
-                print("[COOLER] WARNING: cooler_on() called but is_cooler_on() returns False!", flush=True)
+            print(f"[COOLER] Cooler ON, target {self._saved_target_temp}°C", flush=True)
 
     def _apply_startup_options(self):
         """Apply command line options after UI is ready."""
@@ -1396,11 +1632,12 @@ class AndorUI:
 
     def _check_temp_for_batch(self):
         """Check if temperature is stable before starting batch capture."""
-        temp, status = self.camera.get_temperature()
+        # Use temperature from worker's periodic updates (no direct camera call)
+        temp = self.temperature
         target = self.target_temp_spinbox.value()
 
         # Consider stable if within 2 degrees or status indicates stable
-        if abs(temp - target) <= 2 or status == 1:  # DRV_TEMPERATURE_STABILIZED
+        if abs(temp - target) <= 2 or self.temp_status == "Stabilized":
             print(f"[BATCH] Temperature stable at {temp:.1f}°C")
             self.batch_temp_ready = True
             if self.batch_auto_start:
@@ -1712,9 +1949,14 @@ class AndorUI:
         # Only gradual shutdown turns it off
 
         if self.worker.running:
+            print("[UI] Stopping worker...")
             self.worker.stop_capture()
+            # Worker loop checks running every ~5ms and calls abort_acquisition() on exit
             self.thread.quit()
-            self.thread.wait()
+            if not self.thread.wait(5000):
+                print("[UI] Worker thread did not stop in 5s, continuing anyway")
+            else:
+                print("[UI] Worker stopped")
 
 
 # ============================================================================
@@ -1749,8 +1991,12 @@ Keyboard shortcuts:
                         help="EM gain DAC value (0-4095) (default: 1000)")
     parser.add_argument("-count", type=int, default=100,
                         help="Number of frames to capture per file (default: 100)")
-    parser.add_argument("-temp", type=int, default=-60,
-                        help="Target temperature in Celsius (default: -60)")
+    parser.add_argument("-temp", type=int, default=-80,
+                        help="Target temperature in Celsius (default: -80)")
+    parser.add_argument("--fast", action="store_true",
+                        help="Use maximum readout speed (30 MHz HS, fastest VS, +2 VS amplitude)")
+    parser.add_argument("--vs-amp", type=int, default=None, metavar="N",
+                        help="Vertical clock amplitude index (0=Normal, 1=+1, 2=+2, etc.)")
     parser.add_argument("-sim", "--simulate", action="store_true",
                         help="Force simulated camera")
 
@@ -1789,10 +2035,12 @@ Keyboard shortcuts:
                         help="Filter name (e.g., Ha, OIII, L)")
     parser.add_argument("--data-dir", type=str, default=".",
                         help="Base directory for data (default: current dir)")
+    parser.add_argument("--ratio", type=float, default=1.0,
+                        help="Center crop ratio (0.5 = center 50%%, 1.0 = full frame)")
 
     # Batch/scripted capture mode
-    parser.add_argument("--capture", type=int, default=20000, metavar="N",
-                        help="Capture N total frames then exit (default: 20000)")
+    parser.add_argument("--capture", type=int, default=220000, metavar="N",
+                        help="Capture N total frames then exit (default: 220000)")
     parser.add_argument("--auto-start", action="store_true",
                         help="Start capturing immediately on startup")
     parser.add_argument("--wait-temp", action="store_true",
@@ -1810,16 +2058,14 @@ Keyboard shortcuts:
     # Get camera (real or simulated)
     camera = get_camera(simulate=args.simulate)
 
-    # Configure camera
+    # Configure camera (with brief delays to let I2C settle)
     camera.set_exposure_time(args.exp)
     camera.set_output_amplifier(0)  # EM amplifier
     camera.set_hs_speed(HS, 0)  # index=1 (20 MHz), EM amp
     camera.set_em_gain_mode(1)  # 12-bit DAC (0-4095)
-
     camera.set_preamp_gain(1)  # 2x preamp
     camera.set_vs_speed(0)  # VS speed index 1
-    #camera.set_emccd_gain(args.gain)
-    camera.set_temperature(args.temp)
+
     #camera.optimize_readout_speed(use_em_amplifier=True)
 
     # Create and run UI
@@ -1830,12 +2076,13 @@ Keyboard shortcuts:
     finally:
         # Set cooler mode based on whether we did a proper shutdown
         if ui.cooler_shutdown_complete:
-            # Cooler was already warmed up and turned off
             camera.set_cooler_mode(False)
-            print("Camera closing (cooler was shut down)")
+            print("Camera closing (cooler was shut down)", flush=True)
         else:
-            # Keep cooler running after ShutDown
+            # Always keep cooler running after ShutDown (matches old behavior)
             camera.set_cooler_mode(True)
-            print("Camera closing (cooler will stay on)")
+            print("Camera closing (cooler will stay on)", flush=True)
         camera.close_shutter()
+        print("b4 close", flush=True)
         camera.close()
+        print("[MAIN] Camera closed", flush=True)
