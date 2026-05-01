@@ -50,5 +50,42 @@ info/
 # Binary libraries (platform-specific, use install.sh)
 lib/
 
+# Secrets / credentials
+token
+
+# Date-based data directories at top level
+[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
+
+# Calibration / acquisition output directories
+.ff_mar4/
+.fffx/
+.flat/
+dd/
+esk/
+eskx/
+fast/
+fclear/
+ff/
+ff_fast_dual/
+fff/
+flat/
+fwhm/
+leo1/
+lib1/
+m42_50/
+n3841/
+
+# Trace / position files
+andor_trace.txt
+focus_pos.txt
+
+# Old code (kept locally, not pushed)
+andor_old.py
+andor_ui_old.py
+
+# Local-only configs
+navigator_settings.json
+d1.ini
+
 # Misc
 x
